@@ -2,9 +2,9 @@
 
 *Asignación multieslabón y des-censurado de demanda para un ciclo semanal de S&OP.*
 
-[![CI](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml/badge.svg)](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml) [![tests](https://img.shields.io/badge/tests-65%20passed-brightgreen)](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/python-3.11-blue)](https://www.python.org/) [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![Datos](https://img.shields.io/badge/datos-cat%C3%A1logo%20sint%C3%A9tico-informational)](#4-contrato-de-datos-sintéticos)
+[![CI](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml/badge.svg)](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml) ![Python](https://img.shields.io/badge/python-3.11+-1E3A5F?style=flat-square) [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE) [![Datos](https://img.shields.io/badge/datos-cat%C3%A1logo%20sint%C3%A9tico-4A5568?style=flat-square)](#4-contrato-de-datos-sintéticos)
 
-**Español** · [English](README.md) · [Registro de decisiones](DECISIONS.md) · [Fuentes de diagramas](assets/diagrams/README.md)
+**Español** · [English](README.md) · [Método](METHOD.md) · [Registro de decisiones](DECISIONS.md) · [Fuentes de diagramas](assets/diagrams/README.md)
 
 **Un motor semanal de S&OP que decide cuál es la demanda real, dónde debe estar el stock y qué envía la fábrica, con cada restricción auditable.**
 
@@ -26,7 +26,7 @@
 - [2. Topología del sistema y flujo de datos](#2-topología-del-sistema-y-flujo-de-datos)
 - [3. Inicio rápido](#3-inicio-rápido)
 - [4. Contrato de datos sintéticos](#4-contrato-de-datos-sintéticos)
-- [5. Especificación matemática](#5-especificación-matemática)
+- [5. Resumen del motor de decisión](#5-resumen-del-motor-de-decisión)
 - [6. Unit economics](#6-unit-economics-fba-sano-vs-fba-penalizado-vs-shopify-dtc)
 - [7. Libro Excel de firma](#7-libro-excel-de-firma)
 - [8. Estructura del repositorio](#8-estructura-del-repositorio)
@@ -245,304 +245,27 @@ El generador produce un esquema relacional coherente. Cada feed es determinista 
 
 La capa de ingesta rechaza claves duplicadas, SKU huérfanos, inventario negativo, flags de quiebre inválidos, τ fuera de `[0,1]`, cantidades que no son múltiplos de cartón y archivos faltantes. Ver `src/data/ingestion.py`.
 
-## 5. Especificación matemática
+## 5. Resumen del motor de decisión
 
-Todas las fórmulas están implementadas en `src/engine/`. El libro presenta las decisiones del motor y mantiene viva la aritmética (unidades, CBM, exposición, chequeos y agregados).
+El motor ejecuta cuatro etapas en `src/engine/`, con todas las ecuaciones y derivaciones documentadas en [`METHOD.md`](METHOD.md):
 
-### 5.1 Des-censurado de demanda
+1. **Des-censurado de demanda (`unconstraining.py`):** trata las ventas observadas como un proceso Poisson adelgazado por la exposición diaria en stock $\tau_{it} \in [0,1]$. Si un SKU no tiene días activos en los últimos 30 días, el motor amplía la ventana (30d → 90d → 365d) antes de recurrir a la imputación por SKUs hermanos.
+2. **Stock de seguridad en dos eslabones y escudo de tarifas (`multiechelon.py`):** combina la varianza de demanda y lead time en ambos carriles (3PL → FBA: 14 ± 3 días; fábrica → 3PL: 75 ± 10 días). Los SKUs principales no exentos llevan un escudo de 32 días en FBA (umbral de 28 días de Amazon + 4 días de colchón), y las transferencias redondean a cartones master sin superar el tope de 120 días de antigüedad.
+3. **MOQ de fábrica y mochila de contenedor 20' GP (`container_knapsack.py`):** concilia los MOQ por SKU (300-500 u), el piso agregado de 5.000 unidades y el tope de 135 días de DOS, rellenando el volumen restante del contenedor con una mochila entera voraz sobre velocidad de margen por CBM en Tier A (**28,770 / 28,8 CBM, 99,9%**).
+4. **Auditoría de tarifas y payback de remoción (`fee_audit.py`):** valora las tarifas 2026 de bajo inventario (3.442,00 $ de exposición máxima a 30 días) y recargos de inventario envejecido (38,63 $/mes), recomendando `EXECUTE REMOVAL` solo cuando el payback es ≤ 12 meses y `DISCOUNT 25% NOW` en caso contrario.
 
-Para cada canal de forma independiente (Amazon FBA y Shopify DTC), sobre una ventana móvil de 30 días. Sea $`D_i`$ la tasa de demanda diaria latente del SKU hijo $`i`$, y sea $`\tau_{it}\in[0,1]`$ la fracción del día $`t`$ en la que el SKU estuvo realmente disponible para comprar. Las ventas observadas son un proceso de conteo adelgazado,
+### Backtest del estimador (nueve cortes walk-forward)
 
-$$
-S_{it}\mid D_i \sim \mathrm{Poisson}(\tau_{it}D_i).
-$$
+Evaluado frente a la demanda latente previa al truncamiento (`python -m src.diagnostics.estimator_backtest`):
 
-**Nivel 1: extrapolación por días activos.** Sobre una ventana $`W`$, la log-verosimilitud es
-
-$$
-\ell(D_i)=\sum_{t\in W}\Big[S_{it}\log(\tau_{it}D_i)-\tau_{it}D_i-\log(S_{it}!)\Big],
-$$
-
-y la condición de primer orden $`\partial\ell/\partial D_i=0`$ produce
-
-$$
-\;\hat D_i^{\text{act}}=\frac{\sum_{t\in W}S_{it}}{\sum_{t\in W}\tau_{it}}\;
-$$
-
-Éste es el estimador de máxima verosimilitud de la tasa de demanda para un proceso de Poisson adelgazado. Un quiebre total aporta cero al numerador y al denominador, de modo que se excluye de la tasa en lugar de interpretarse erróneamente como demanda cero. Cada SKU-día lleva un peso de exposición
-
-$$
-\tau_{it}=
-\begin{cases}
-1, & I_{it}^{\text{open}}>0,\; I_{it}^{\text{close}}>0,\\
-0, & I_{it}^{\text{open}}\le 0,\\
-\min\!\left(1,\;\dfrac{S_{it}}{\max\!\big(S_{it},\hat D_{i,t-1}\big)+\tfrac12\hat\sigma_{i,t-1}}\right), & I_{it}^{\text{open}}>0,\; I_{it}^{\text{close}}=0.
-\end{cases}
-$$
-
-La rama de quiebre parcial es un proxy acotado de supervivencia: el denominador es la demanda esperada previa más media desviación estándar, de modo que el peso cae cuanto más temprano ocurre el quiebre y nunca supera uno.
-
-**Nivel 2: imputación transversal entre hermanos.** Cuando el SKU $`i`$ está censurado, los hermanos con stock de la misma familia padre revelan el tráfico faltante. Defina la participación activa de hermanos y su complemento inactivo
-
-$$
-\Omega_A=\sum_{j\in P\setminus\{i\}}\omega_{j\mid P}\,\mathbf{1}[j\text{ activo}],
-\qquad
-\Omega_I=1-\Omega_A,
-$$
-
-donde $`\omega_{j\mid P}`$ es la participación estacionaria del padre. Con el parámetro de canibalización/sustitución $`\gamma_P=0,10`$,
-
-$$
-\hat D_{it}^{\text{cs}}
-=\omega_{i\mid P}\;
-\frac{\sum_{j\in P\setminus\{i\}}\mathbf{1}[j\text{ activo}]\,S_{jt}}
-{\Omega_A+\gamma_P\,\Omega_I}.
-$$
-
-El término $`\gamma_P\Omega_I`$ reconoce que parte del volumen observado de los hermanos es **sustitución** de hermanos no disponibles, no demanda incremental del padre. Incluirlo en el denominador evita sobre-acreditar al SKU focal. Los estimadores diarios se promedian sobre los días censurados $`C_i`$ de la ventana:
-
-$$
-\hat D_i^{\text{cs}}=\frac{1}{|C_i|}\sum_{t\in C_i}\hat D_{it}^{\text{cs}}.
-$$
-
-**Escalera de fallback: ensancha la ventana antes de extrapolar.** Un SKU totalmente agotado no aporta nada a $`\hat D_i^{\text{act}}`$: numerador y denominador son cero, así que la tasa está indefinida, no es cero. El motor ensancha la ventana de exposición en un orden fijo en lugar de extrapolar desde un mes sin información:
-
-$$
-\hat D_i=
-\begin{cases}
-\hat D_i^{\text{act}}(30\text{d}), & \tau_{i,30}>0,\\
-\hat D_i^{\text{act}}(90\text{d}), & \tau_{i,30}=0,\ \tau_{i,90}>0,\\
-\hat D_i^{\text{act}}(365\text{d}), & \tau_{i,90}=0,\ \tau_{i,365}>0,\\
-\hat D_i^{\text{cs}}, & \text{en otro caso}.
-\end{cases}
-$$
-
-Es el mismo estimador de máxima verosimilitud aplicado a la ventana más amplia en la que el SKU estuvo realmente a la venta. El prior de hermanas es el último recurso porque su denominador $`\Omega_A+\gamma_P\Omega_I`$ colapsa a $`\gamma_P=0.10`$ cuando toda una familia está agotada, lo que multiplica la estimación por diez aproximadamente.
-
-**Rechazado: mezcla de credibilidad empírico-bayesiana.** La primera versión publicada contraía el estimador de días activos hacia el prior de hermanas,
-
-$$
-\hat D_i=\frac{n_i}{n_i+\kappa}\,\hat D_i^{\text{act}}+\frac{\kappa}{n_i+\kappa}\,\hat D_i^{\text{cs}},\qquad n_i=\sum_{t\in W}\tau_{it},\quad \kappa=7,
-$$
-
-la media posterior de un modelo Gamma-Poisson con fuerza previa de $`\kappa`$ pseudo-días. Se sigue calculando como columna de diagnóstico, pero no es la regla enviada.
-
-### 5.1.1 Backtest del estimador
-
-Cuatro candidatos se puntuaron sobre nueve cortes mensuales entre 2026-02 y el snapshot en vivo. Cada corte ve solo la historia disponible en esa fecha; el objetivo es la demanda FBA latente que el generador extrajo *antes* de que el inventario la truncase.
-
-| Estimador | Sesgo medio | WAPE medio | Peor WAPE | WAPE en el subconjunto agotado |
+| Estimador | Sesgo medio | WAPE medio | Peor WAPE | WAPE en subconjunto censurado |
 | :--- | ---: | ---: | ---: | ---: |
-| **Escalera enviada** | **+0,5%** | **1,1%** | **2,4%** | **39,5%** |
-| Naive (ventas / 30) | −4,5% | 4,5% | 15,3% | 100,0% |
-| Mezcla κ=7 | +5,8% | 7,0% | 13,3% | 318,5% |
-| Solo prior de hermanas | +6,3% | 10,3% | 25,3% | 318,5% |
+| **Escalera implementada (30d → 90d → 365d → hermanos)** | **+0,5%** | **1,1%** | **2,4%** | **39,5%** |
+| Run-rate ingenuo (ventas / 30) | −4,5% | 4,5% | 15,3% | 100,0% |
+| Mezcla de credibilidad κ=7 | +5,8% | 7,0% | 13,3% | 318,5% |
+| Solo prior de hermanos | +6,3% | 10,3% | 25,3% | 318,5% |
 
-La tabla cierra tres discusiones. El naive no es competitivo: cuenta un día de quiebre como un día de ventas cero, y el daño escala con la censura, de 1,1% frente a 1,2% en el corte menos censurado a 15,3% frente a 2,4% en el snapshot. La mezcla κ=7 también pierde, y pierde justo en los SKU que motivan el módulo: 318% de WAPE en el subconjunto agotado, porque entrega un SKU totalmente agotado al prior de hermanas, que multiplica por diez cuando la familia está oscura. La escalera es lo que arregla ese subconjunto, de 318% a 39%.
-
-Reproducible con `python -m src.diagnostics.estimator_backtest`; la tabla por corte está en `data/processed/estimator_backtest.csv` y la nota en `outputs/estimator_backtest.md`.
-
-**Léelo como el mejor caso.** El objetivo no tiene error de muestreo porque es la extracción latente del propio simulador. Es un test de recuperación contra un proceso generador conocido, no un backtest de previsión fuera de muestra; en producción el objetivo sería más ruidoso y la brecha entre los cuatro candidatos, mayor. Lo que se traslada es el ranking, no el WAPE absoluto.
-
-La volatilidad se estima solo con días activos no censurados y luego se recorta al sobre de CV publicado del tier $`(\ell_t,u_t)`$:
-
-$$
-\hat\sigma_i=\min\!\Big[\max\!\big(s_i,\;\mathrm{clip}(\mathrm{CV}_i^{\text{prior}},\ell_t,u_t)\,\hat D_i\big),\;\;u_t\,\hat D_i\Big],
-$$
-
-donde $`s_i`$ es la desviación estándar muestral de las ventas en días activos. Los ceros censurados se excluyen a propósito: un quiebre es una cota inferior de la demanda, no evidencia de colapso. La velocidad y la varianza global combinan los canales bajo independencia:
-
-$$
-\hat D_i^{\text{global}}=\hat D_i^{\text{FBA}}+\hat D_i^{\text{DTC}},
-\qquad
-\hat\sigma_i^{\text{global}}=\sqrt{\big(\hat\sigma_i^{\text{FBA}}\big)^2+\big(\hat\sigma_i^{\text{DTC}}\big)^2}.
-$$
-
-El módulo también expone la esperanza Tobit Tipo I y el ratio inverso de Mills para auditoría/investigación:
-
-$$
-\mathbb{E}[D^\star\mid D^\star\ge I]=\mu+\sigma\,\lambda\!\left(\frac{I-\mu}{\sigma}\right),
-\qquad
-\lambda(z)=\frac{\phi(z)}{1-\Phi(z)}.
-$$
-
-### 5.2 Buffers multi-eslabón y escudo de política
-
-**Convolución de varianza.** Sea la demanda diaria $`D_t`$ i.i.d. con media $`\bar D`$ y varianza $`\sigma_D^2`$, y sea el lead time $`L`$ independiente con media $`\bar L`$ y varianza $`\sigma_L^2`$. La demanda durante el lead time es
-
-$$
-X=\sum_{t=1}^{L}D_t .
-$$
-
-Condicionado a $`L`$, $`\mathbb{E}[X\mid L]=\bar D L`$ y $`\mathrm{Var}(X\mid L)=L\sigma_D^2`$. La ley de varianza total da
-
-$$
-\mathrm{Var}(X)
-=\underbrace{\mathbb{E}\big[\mathrm{Var}(X\mid L)\big]}_{\text{ruido de demanda}}
-+\underbrace{\mathrm{Var}\big(\mathbb{E}[X\mid L]\big)}_{\text{ruido de lead time}}
-=\bar L\,\sigma_D^2+\bar D^2\,\sigma_L^2 .
-$$
-
-Por lo tanto,
-
-$$
-\;\sigma_{DL,k}^2=\bar L_k\,\sigma_D^2+\bar D^2\,\sigma_{L,k}^2,\qquad SS_k=z_\alpha\,\sigma_{DL,k}\;
-$$
-
-con $`L_1=14`$ d / $`\sigma_{L_1}=3`$ d (3PL → FBA) y $`L_2=75`$ d / $`\sigma_{L_2}=10`$ d (fábrica → 3PL). Los niveles de servicio son AX 98% ($`z=2,054`$), AY 97% (1,881), BX/BY 95% (1,645), CZ 90% (1,282). La fracción de varianza atribuible al lead time es
-
-$$
-\rho_k=\frac{\bar D^2\sigma_{L,k}^2}{\bar L_k\sigma_D^2+\bar D^2\sigma_{L,k}^2},
-$$
-
-que es la cantidad que la suite verifica como $`>0,85`$ para AX en L1 y $`>0,93`$ en L2. Esa dominancia es la razón matemática por la que el motor invierte en **control del lead time**, no solo en buffers más grandes.
-
-**Escudo de política.** Amazon aplica la tarifa de bajo inventario 2026 cuando el HDoS efectivo cae bajo 28 días. Para SKU héroe no exentos (al menos 20 unidades en la semana móvil), el buffer FBA se eleva a
-
-$$
-\;B_{\text{FBA}}=\max\!\big(SS_1,\;32\,\bar D_{\text{FBA}}\big)\;
-$$
-
-Los 32 días son el umbral de 28 días más un colchón operativo de 4 días, de modo que un shock normal de demanda de lunes a lunes no puede empujar al SKU a la banda de penalización antes de que aterrice la siguiente transferencia. Para SKU exentos o de bajo volumen, $`B_{\text{FBA}}=SS_1`$.
-
-**Políticas de reposición.**
-
-$$
-\begin{aligned}
-ROP_1 &= \bar D_{\text{FBA}}\,\bar L_1 + B_{\text{FBA}},\\
-Smax_1 &= \bar D_{\text{FBA}}\,(\bar L_1 + 21) + B_{\text{FBA}},\\
-ROP_2 &= \bar D_{\text{global}}\,\bar L_2 + SS_2 + B_{\text{FBA}},\\
-Smax_2 &= \bar D_{\text{global}}\,(\bar L_2 + 45) + SS_2 + B_{\text{FBA}}.
-\end{aligned}
-$$
-
-**Redondeo de cartón maestro seguro por edad.** Una transferencia de $`q`$ cartones maestros lleva el stock FBA de $`IP_{\text{FBA}}`$ a $`IP_{\text{FBA}}+qM`$. El objetivo redondeado es
-
-$$
-q^\star=
-\begin{cases}
-M\left\lceil\dfrac{\max(0,\,Smax_1-IP_{\text{FBA}})}{M}\right\rceil, & IP_{\text{FBA}}+M\left\lceil\dfrac{\max(0,\,Smax_1-IP_{\text{FBA}})}{M}\right\rceil \le 120\,\bar D_{\text{FBA}},\\
-M\left\lfloor\dfrac{120\,\bar D_{\text{FBA}}-IP_{\text{FBA}}}{M}\right\rfloor, & \text{en caso contrario},
-\end{cases}
-$$
-
-y la orden ejecutable se recorta además por lo que el 3PL posee físicamente:
-
-$$
-q^{\text{exec}}=\min\!\left(q^\star,\;\left\lfloor\frac{OH_{\text{3PL}}}{M}\right\rfloor\right).
-$$
-
-Redondear **hacia arriba** captura el beneficio de servicio de un cartón completo; redondear **hacia abajo** es el respaldo que garantiza que el tope de 120 días post-transferencia nunca se vulnere. Por eso el plan de transferencia es exacto en cartones y seguro por edad al mismo tiempo.
-
-### 5.3 MOQ de fábrica y knapsack de contenedor
-
-**Conciliación de MOQ por SKU.** Para cada SKU disparado, sea $`M_i`$ la cantidad de unidades por cartón maestro e $`IP_i^{sys}=IP_{\text{FBA}}+OH_{\text{3PL}}-Allocated_{\text{DTC}}`$. El déficit bruto y el conteo de cartones sin restricción son
-
-$$
-\Delta_i=\max\!\big(0,\;Smax_{2,i}-IP_i^{sys}\big),
-\qquad
-q_i^{\text{raw}}=\left\lceil\frac{\Delta_i}{M_i}\right\rceil .
-$$
-
-El piso del proveedor es $`q_i^{MOQ}=\lceil MOQ_i/M_i\rceil`$, y el tope de 135 días implica
-
-$$
-q_i^{\text{cap}}=\left\lfloor\frac{135\,\bar D_i-IP_i^{sys}}{M_i}\right\rfloor .
-$$
-
-Por lo tanto, el número de cartones ordenado es
-
-$$
-q_i=
-\begin{cases}
-\max\!\big(q_i^{MOQ},\;\min(q_i^{\text{raw}},q_i^{\text{cap}})\big), & q_i^{\text{cap}}\ge q_i^{MOQ},\\
-q_i^{MOQ}\quad (\text{MOQ OVERRIDE}), & q_i^{\text{cap}} \lt q_i^{MOQ}.
-\end{cases}
-$$
-
-La rama de override es deliberada. El MOQ del proveedor es una restricción **física**; el tope de DOS es una restricción de **planificación**. Cuando chocan, gana la restricción física, pero la violación se muestra en lugar de ocultarse.
-
-**Piso agregado del PO.** La orden se eleva luego al MOQ agregado de 5.000 unidades,
-
-$$
-\sum_i q_i M_i\ \ge\ 5{.}000,
-$$
-
-adelantando los SKU más cercanos a quiebre en incrementos exactos de MOQ por SKU. Si el volumen semanal bruto excede 28,8 CBM, se cargan primero los cartones más urgentes (menor days-to-breach, luego mayor velocidad) y el remanente se difiere explícitamente al siguiente ciclo de lunes.
-
-**Selección de contenedor.** `<15 CBM` → LCL, `15–28,8 CBM` → un 20' GP, `28,8–70 CBM` → un 40' HC, más de 70 CBM → múltiples 40' HC. Para un 20' GP la base se recorta para dejar 1,8 CBM de reserva; luego la capacidad restante se asigna con un **knapsack entero greedy sobre SKU Tier A**.
-
-**Objetivo.** Para cada candidato Tier A $`i`$, defina el margen bruto unitario antes del referral de Amazon y la velocidad de beneficio por cartón
-
-$$
-GM_i=P_i^{\text{retail}}-c_i^{\text{landed}}-0{,}15\,P_i^{\text{retail}},
-\qquad
-\pi_i=\frac{\bar D_i\,GM_i}{v_i^{\text{carton}}}.
-$$
-
-El top-up resuelve
-
-$$
-\begin{aligned}
-\max_{x_i}\quad & \sum_{i\in A}\pi_i\,x_i\\
-\text{s.a.}\quad
-& \sum_{i\in A} x_i\,v_i^{\text{carton}} \le C-\sum_j q_j\,v_j^{\text{carton}},\\
-& IP_i^{sys}+(q_i+x_i)M_i \le 135\,\bar D_i,\\
-& x_i\in\mathbb{Z}_{\ge 0},\\
-& x_i=0\ \text{o}\ x_i\ge \left\lceil MOQ_i/M_i\right\rceil \quad\text{para líneas nuevas,}
-\end{aligned}
-$$
-
-donde $`C\in\{28{,}8,\,70{,}0\}`$ CBM. Como cada cartón de un SKU dado tiene volumen y beneficio idénticos, $`x_i`$ se asigna greedy en $`\pi_i`$ descendente hasta que se agote la capacidad o se active el tope de DOS. La regla greedy es exacta para la relajación **fraccionaria**; sobre enteros es una heurística acotada cuya brecha máxima es un cartón por SKU. Nunca se emiten cartones fraccionarios ni cargas por encima de capacidad. La corrida base llena el 20' GP a **28,770 / 28,8 CBM (99,9%)** con 492 cartones y 41.850 unidades.
-
-### 5.4 Auditoría de riesgo de tarifas
-
-**Tarifa de bajo inventario (2026).** El HDoS efectivo es el peor de las dos ventanas publicadas,
-
-$$
-h_i^{\text{eff}}=\max\!\big(h_i^{30},h_i^{90}\big),
-$$
-
-y el recargo por unidad es una función por tramos de ese HDoS efectivo:
-
-$$
-f_i=
-\begin{cases}
-0{,}89, & h_i^{\text{eff}} \lt 14,\\
-0{,}63, & 14\le h_i^{\text{eff}} \lt 21,\\
-0{,}32, & 21\le h_i^{\text{eff}} \lt 28,\\
-0{,}00, & h_i^{\text{eff}}\ge 28,
-\end{cases}
-\qquad
-f_i=0\ \text{si está exento o }w_i \lt 20.
-$$
-
-La exposición a 30 días que registra el motor es
-
-$$
-E=\sum_i f_i\,q_i^{\text{exec}}M_i,
-$$
-
-que en la línea base es **$3.442,00**. Es una exposición sobre las unidades que se están transfiriendo, no un pronóstico de la factura real; Amazon factura el libro de Seller Central a nivel FNSKU.
-
-**Recargo por inventario envejecido (2026).** Nueve tramos mensuales: $0 hasta 180 días; $0,50 / $1,00 / $1,50 para 181–270 días; **$5,45 en el acantilado de 271–300 días**; $5,70 / $5,90 hasta 365 días; $6,90 con piso de $0,30/unidad para 366–455 días; $7,90 con piso de $0,35/unidad para 456+ días. Para un FNSKU con unidades $`u_{ib}`$ en el bucket de edad $`b`$ y volumen unitario $`\nu_i`$,
-
-$$
-AIS_i=\sum_b u_{ib}\,\nu_i\,r_b
-\quad\text{con}\quad
-AIS_{i,b}=\max\!\big(u_{ib}\nu_i r_b,\;u_{ib}\phi_b\big)\ \text{para tramos con piso,}
-$$
-
-donde $`r_b`$ es la tarifa volumétrica mensual y $`\phi_b`$ el piso por unidad. La línea base proyecta **$38,63/mes**.
-
-**Decisión de remoción.** La remoción cuesta $0,84/unidad, por lo que el payback contra el recargo proyectado es
-
-$$
-\tau_i^{\text{payback}}=\frac{0{,}84\,u_i}{\widehat{AIS}_i}.
-$$
-
-`EXECUTE REMOVAL` cuando $`\tau_i^{\text{payback}}\le 12`$ meses; en caso contrario, la línea se etiqueta `DISCOUNT 25% NOW` para liquidar el stock antes del siguiente snapshot del día 15 en lugar de pagar una remoción no económica. La línea base produce **2 recomendaciones de remoción**.
-
+La regla ingenua confunde los días de rotura de stock con demanda cero, y la mezcla κ=7 se dispara en SKUs agotados cuando toda la familia está sin stock. Ampliar la ventana de exposición antes de extrapolar reduce el WAPE del subconjunto censurado del 318,5% al 39,5%. Las derivaciones completas están en [`METHOD.md`](METHOD.md).
 ## 6. Unit economics: FBA sano vs FBA penalizado vs Shopify DTC
 
 La política de inventario solo es defendible si está conectada con el margen de contribución. La tabla valora una unidad del producto insignia **P01 Aero Packing Cube** (MSRP \$40,00, FOB \$4,20, landed \$5,15) en tres estados operativos: FBA con días de suministro sanos, FBA dentro de la banda de penalización <14 días, y Shopify DTC despachado desde el 3PL.
@@ -596,8 +319,9 @@ El recálculo nativo no forma parte de CI porque requiere una instalación de Ex
 ## 8. Estructura del repositorio
 
 ```text
-.
+omnichannel-inventory-control-tower/
 ├── main.py                          punto de entrada CLI
+├── METHOD.md                        especificación matemática completa
 ├── DECISIONS.md                     registro de decisiones: alternativas y su coste
 ├── requirements.txt                 dependencias fijadas de runtime y test
 ├── LICENSE                          MIT
@@ -693,8 +417,4 @@ MIT. Ver [LICENSE](LICENSE).
 
 ## Autor
 
-Jaime Pérez Gómez. [GitHub](https://github.com/magnumjpg) · [LinkedIn](https://www.linkedin.com/in/jaime-p%C3%A9rez-656919237/) · [jaimeperezgms@gmail.com](mailto:jaimeperezgms@gmail.com)
-
----
-
-**Hecho para operadores, no para dashboards.** Cambie una celda de política, recalcule y el plan se mueve, con todas las restricciones todavía visibles.
+Jaime Pérez · [GitHub](https://github.com/magnumjpg) · [LinkedIn](https://www.linkedin.com/in/jaime-p%C3%A9rez-656919237/) · [jaimeperezgms@gmail.com](mailto:jaimeperezgms@gmail.com)
