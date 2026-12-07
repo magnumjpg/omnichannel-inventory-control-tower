@@ -2,7 +2,7 @@
 
 *Multi-echelon allocation and demand unconstraining for a weekly S&OP cycle.*
 
-[![CI](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml/badge.svg)](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml) ![Python](https://img.shields.io/badge/python-3.11+-1E3A5F?style=flat-square) [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE) [![Data](https://img.shields.io/badge/data-synthetic%20catalog-4A5568?style=flat-square)](#4-synthetic-data-contract)
+[![CI](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml/badge.svg)](https://github.com/magnumjpg/omnichannel-inventory-control-tower/actions/workflows/tests.yml) ![Python](https://img.shields.io/badge/python-3.11+-1E3A5F?style=flat-square) [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE) [![Data](https://img.shields.io/badge/data-synthetic%20catalog-4A5568?style=flat-square)](#3-synthetic-data-contract)
 
 **English** · [Español](README_ES.md) · [Method](METHOD.md) · [Decisions](DECISIONS.md) · [Diagrams](assets/diagrams/README.md)
 
@@ -24,14 +24,14 @@
 
 - [1. Executive baseline](#1-executive-baseline)
 - [2. System topology and data flow](#2-system-topology-and-data-flow)
-- [3. Quick start](#3-quick-start)
-- [4. Synthetic data contract](#4-synthetic-data-contract)
-- [5. Decision engine overview](#5-decision-engine-overview)
-- [6. Unit economics](#6-unit-economics-healthy-fba-vs-penalized-fba-vs-shopify-dtc)
-- [7. The Excel sign-off workbook](#7-the-excel-sign-off-workbook)
-- [8. Repository layout](#8-repository-layout)
-- [9. Reproducibility and testing](#9-reproducibility-and-testing)
-- [10. Assumptions and limits](#10-assumptions-and-limits)
+- [3. Synthetic data contract](#3-synthetic-data-contract)
+- [4. Decision engine overview](#4-decision-engine-overview)
+- [5. Unit economics](#5-unit-economics-healthy-fba-vs-penalized-fba-vs-shopify-dtc)
+- [6. The Excel sign-off workbook](#6-the-excel-sign-off-workbook)
+- [7. Assumptions and limits](#7-assumptions-and-limits)
+- [8. Quick start](#8-quick-start)
+- [9. Repository layout](#9-repository-layout)
+- [10. Reproducibility and testing](#10-reproducibility-and-testing)
 - [11. Documentation](#11-documentation)
 - [License](#license)
 - [Author](#author)
@@ -167,7 +167,120 @@ flowchart TD
 
 Every derived number in `outputs/` is reproducible from the six raw feeds plus `src/config.py`. `generation_truth.csv` sits outside this path on purpose: it carries the injected scenario labels for validation only, and no production module reads it.
 
-## 3. Quick start
+## 3. Synthetic data contract
+
+The generator produces a coherent relational star schema. Every feed is deterministic for a given seed and every foreign key resolves to `catalog_master.sku_id`.
+
+| Feed | Grain | Key fields |
+| :--- | :--- | :--- |
+| `catalog_master.csv` | 1 row per child FNSKU | `sku_id`, `parent_sku_id`, dimensions, `abc_xyz_tier`, carton/MOQ spec, costs, `parent_stationary_share` |
+| `amazon_fba_inventory.csv` | 1 row per FNSKU at snapshot | available, FC transfer, inbound, 30/90-day HDoS, five age buckets, 7-day sales |
+| `shopify_sales_report.csv` | 1 row per DTC order line | timestamp, SKU, quantity, gross price, discount, fulfillment status |
+| `warehouse_3pl_stock.csv` | 1 row per FNSKU at snapshot | on-hand, sealed cartons, loose picks, DTC allocation |
+| `daily_sales_history.csv` | 1 row per SKU × channel × day | opening/closing inventory, observed sales, stockout flag, exposure weight τ |
+| `open_purchase_orders.csv` | 1 row per open PO line | ordered/open units, status, freight mode, 3PL ETA |
+| `generation_truth.csv` | validation-only | true daily mean, latent demand, scenario flags and target days |
+| `demand_unconstrained.csv` | 1 row per child SKU | `naive_30d`, `mu_active`, `mu_cs`, `baseline_90d`, `baseline_365d`, shipped `mu_unconstrained`, `sigma_unconstrained`, DTC and global velocities |
+| `estimator_backtest.csv` | 1 row per cutoff × estimator | bias, WAPE, median APE and the censored-subset metrics; produced by the diagnostics backtest, never read by the pipeline |
+
+### Design parameters
+
+- **History:** 365 days; snapshot **2026-10-25**.
+- **Catalog:** 160 child SKUs across 6 parent families: P01 Aero Packing Cubes (36), P02 Vault Compression Bags (36), P03 Transit Toiletry Kits (36), P04 Grid Tech Organizers (24), P05 Cabin Shoe Bags (16), P06 Mesh Laundry Bags (12).
+- **4-D variant matrix:** P01-P03 sizes S/M/L at **12% / 52% / 36%**; P04 Compact/Large at 60/40; P05 Standard/Large at 65/35; P06 S/M/L at 25/45/30. Six colorways at **38% / 24% / 14% / 11% / 8% / 5%** for P01-P04 and four for P05-P06. Hardware: standard zip 68% / water-resistant zip 32% (P01-P04), drawstring 68% / zip 32% (P05), drawstring 100% (P06).
+- **Realized-mix note:** ABC-XYZ tiers are assigned by family-weighted stationary share rank, not by re-normalizing the design weights. The realized mix therefore deviates from the design matrix: in the three hero packing families, size S is **6.3%** of volume versus 12% designed, Black is **46.5%** versus 38%, and Terracotta is **1.4%** versus 5%, while the Pareto invariant (top 30 SKUs = **73.5%**) holds exactly. This is a deliberate modeling trade-off. Tier-first allocation is what creates the Pareto skew the engine is meant to manage, so the catalog is not re-stratified and no KPI is regenerated for cosmetic mix alignment.
+- **Pareto:** the top 18.8% of SKUs (30) generate **73.5%** of unit volume; AX/AY CV is held in the 0.22-0.45 envelope with 14-48 units/day.
+- **Tiers:** AX 18 · AY 12 · BX 30 · BY 20 · CZ 80.
+- **Master cartons:** P01/P02/P04 = 100 u; P03/P05/P06 = 50 u.
+- **MOQs:** P01/P02/P03/P05 = 300 u; P04/P06 = 500 u. The aggregate PO floor is 5,000 u.
+- **Scenario injection:** 3 critical, 4 penalty-band, 2 aged-cliff SKUs, tagged only in `generation_truth.csv`; flags never leak into production-shaped feeds.
+
+The ingestion layer rejects duplicate catalog keys, orphan SKUs, negative inventory, invalid stockout flags, τ outside `[0,1]`, non-carton PO quantities, and missing files. See `src/data/ingestion.py`.
+
+## 4. Decision engine overview
+
+The engine runs four stages in `src/engine/`, with full equations and derivations documented in [`METHOD.md`](METHOD.md):
+
+1. **Demand unconstraining (`unconstraining.py`):** treats observed sales as a thinned Poisson count process weighted by daily in-stock exposure $\tau_{it} \in [0,1]$. When a SKU has zero active days in the trailing 30-day window, the engine widens the window (30d → 90d → 365d) before falling back to cross-sectional sister-SKU imputation.
+2. **Two-echelon safety stock and fee shield (`multiechelon.py`):** combines demand and lead-time variance across both lanes (3PL → FBA at 14 ± 3 days; factory → 3PL at 75 ± 10 days). Non-exempt hero SKUs get a 32-day FBA buffer (28-day Amazon fee threshold + 4-day cushion), and transfers round to master cartons without breaching the 120-day post-transfer age cap.
+3. **Factory MOQ and 20' GP container knapsack (`container_knapsack.py`):** reconciles per-SKU MOQs (300-500 u), the 5,000-unit aggregate PO floor, and the 135-day DOS cap, then packs remaining container capacity via a greedy integer knapsack over Tier-A profit velocity per CBM (filling the baseline 20' GP to **28.770 / 28.8 CBM, 99.9%**).
+4. **Fee-risk and removal payback audit (`fee_audit.py`):** prices 2026 Amazon Low-Inventory-Level Fees ($3,442.00 worst-case 30-day exposure) and Aged Inventory Surcharges ($38.63/month), recommending `EXECUTE REMOVAL` only when removal payback is ≤ 12 months and `DISCOUNT 25% NOW` otherwise.
+
+### Estimator backtest (nine walk-forward cutoffs)
+
+Scored against latent pre-truncation FBA demand (`python -m src.diagnostics.estimator_backtest`):
+
+| Estimator | Mean bias | Mean WAPE | Worst WAPE | Censored-subset WAPE |
+| :--- | ---: | ---: | ---: | ---: |
+| **Shipped ladder (30d → 90d → 365d → sister)** | **+0.5%** | **1.1%** | **2.4%** | **39.5%** |
+| Naive run-rate (sales / 30) | −4.5% | 4.5% | 15.3% | 100.0% |
+| κ=7 credibility blend | +5.8% | 7.0% | 13.3% | 318.5% |
+| Sister prior only | +6.3% | 10.3% | 25.3% | 318.5% |
+
+The naive rule treats stockout days as zero demand, and the κ=7 blend explodes on fully depleted SKUs when their whole family is dark. Widening the exposure window before extrapolating cuts censored-subset WAPE from 318.5% to 39.5%. Full derivations are in [`METHOD.md`](METHOD.md).
+
+## 5. Unit economics: healthy FBA vs penalized FBA vs Shopify DTC
+
+Inventory policy is only defensible if it is connected to contribution margin. The table below prices one unit of the flagship **P01 Aero Packing Cube** (MSRP \$40.00, FOB \$4.20, landed \$5.15) in three operating states: FBA with healthy days of supply, FBA inside the <14-day penalty band, and Shopify DTC fulfilled from the 3PL.
+
+| Unit P&L line | Healthy FBA | Penalized FBA (<14d) | Shopify DTC |
+| :--- | ---: | ---: | ---: |
+| Gross retail price (MSRP) | \$40.00 | \$40.00 | \$40.00 |
+| Promotional / welcome discount | \$0.00 | \$0.00 | −\$2.00 (5.0%) |
+| **Net realized revenue** | **\$40.00** | **\$40.00** | **\$38.00** |
+| FOB factory cost | −\$4.20 | −\$4.20 | −\$4.20 |
+| Ocean freight, duty, 3PL putaway | −\$0.95 | −\$0.95 | −\$0.95 |
+| FBA inbound LTL transfer | -\$0.45 | -\$0.45 | - |
+| **Gross margin after landed COGS and FBA inbound** | **\$34.40** | **\$34.40** | **\$32.85** |
+| Marketplace referral / payment fee | −\$6.00 (15%) | −\$6.00 (15%) | −\$1.40 (2.9% + \$0.30) |
+| Pick, pack and outbound fulfillment | −\$3.15 (FBA small standard) | −\$3.15 (FBA small standard) | −\$6.20 (3PL pick \$1.65 + postage \$4.55) |
+| **Low-Inventory-Level fee** | \$0.00 | **−\$0.89** | N/A |
+| Monthly storage and aged surcharge | −\$0.02 | −\$0.01 | −\$0.01 |
+| Returns processing and shrinkage | −\$1.35 (8.8%) | −\$1.35 (8.8%) | −\$0.95 (6.2%) |
+| Paid media / customer acquisition | −\$4.80 (12% TACoS) | −\$4.80 (12% TACoS) | −\$11.50 (paid-social CPA) |
+| **Net contribution profit per unit** | **\$19.08** | **\$18.20** | **\$12.79** |
+| **Contribution margin** | **47.7%** | **45.5%** | **33.7%** |
+
+**Assumption ledger: what is a policy constant and what is a benchmark.**
+
+- **From `src/config.py`:** Amazon referral **15%** (`AMAZON_REFERRAL_RATE`), low-inventory surcharge **\$0.89** at <14 days (`LOW_INVENTORY_FEE_US`), DTC welcome discount **5%** (`DTC_WELCOME_DISCOUNT`), DTC payment fee **2.9% + \$0.30** (`DTC_PAYMENT_FEE_RATE`, `DTC_PAYMENT_FIXED_FEE`). The fee is zero in the healthy state because effective HDoS is at or above 28 days.
+- **From 2026 US Amazon FBA / 3PL industry benchmarks (not config constants):** FBA fulfillment **\$3.15/unit** (small standard, ≤4 oz) and 3PL pick-and-post **\$6.20/unit** (\$1.65 pick + \$4.55 postage). These are the only two fulfillment lines not stored in `src/config.py`; they are held constant across the FBA states so the comparison isolates **platform policy**, not vendor negotiation.
+- **Other operating benchmarks:** storage/aged \$0.02, \$0.01 and \$0.01; returns 8.8%, 8.8% and 6.2%; acquisition 12% TACoS, 12% TACoS and an \$11.50 CPA. They are explicit assumptions, not audited actuals.
+- **Scope:** per-unit contribution before fixed overhead, depreciation, FX and corporate payroll. P01 is used because it is the highest-volume family; other families have different retail and landed costs and would move the levels, not the ranking. All percentages are of gross MSRP except the DTC margin, which is stated on net realized revenue of \$38.00.
+
+**Reading the result.** One week inside the <14-day band costs **\$0.88 per unit**, or **4.6% of healthy contribution**, which is exactly why this week's transfer exposure is **\$3,442.00**. That is the economic value of the 32-day policy shield. Shopify DTC earns **\$6.29 less per unit** than healthy FBA, but the gap is not caused by fulfillment alone: paid media is **\$6.70 higher** and 3PL postage is **\$3.05 higher**, partly offset by the absence of the 15% referral fee. DTC is therefore a **margin-mix and customer-ownership decision**, while the FBA shield is **cheap insurance against a known, dated penalty**. The engine optimizes the second; the first belongs to the commercial strategy.
+
+## 6. The Excel sign-off workbook
+
+`outputs/Weekly_Operations_Replenishment_Model.xlsx` contains six tabs, five Excel tables, 21 named policy controls and **8,048 live formulas** (Excel reports 8,070 because four merged ranges inherit their anchor's formula). The Python engine is the single source of truth for policy decisions: unconstrained demand, safety stock, fee shields, ROP/S_max, age-safe carton targets and the container allocation are written as engine outputs. The workbook keeps the arithmetic auditable: units, CBM, fee exposure, alerts, MOQ/DOS checks and every KPI aggregate are live formulas over those decisions.
+
+| Tab | Purpose | Representative live formulas |
+| :--- | :--- | :--- |
+| `00_Exec_Control_Tower` | KPI cockpit, integrity checks, risk register, approval control | `COUNTA(tbl_Catalog[sku_id])`, `SUM`, `COUNTIF`, `CBM_20GP` |
+| `01_Catalog_&_Parameters` | 160-SKU catalog plus policy controls (`B3:B12`, `F3:F12`) | Named ranges drive every other tab |
+| `02_Demand_Unconstraining` | Naive vs active-day vs sister vs fallback pool, σ, uplift | Naive and DTC rates in `G5`/`O5`, uplift and exposure checks `T5:X5`; `K5` is the engine's shipped velocity (ladder `H5` → `Y5` → `J5`) |
+| `03_FBA_Nivel1_Transfer` | SS₁, shield, ROP/Smax, age-safe carton transfer, fee exposure | Transfer `MIN(R5,Q5) × carton_qty` in `S5`; exposure `Z5`; carton check `AB5` |
+| `04_Factory_Nivel2_PO_&_CBM` | SS₂, ROP₂/Smax₂, MOQ reconciliation, top-up, CBM and status | `LET` + `CEILING.MATH` in `P5`; `DOS_Cap` status in `Z5` |
+| `05_Fee_Risk_Audit` | Low-inventory and aged fee exposure, removal payback, recommendation | `AIS_Payback` in `S5`; `EXECUTE REMOVAL` / `DISCOUNT 25% NOW` |
+
+Key controls include `L1_Mean`, `L1_Std`, `L2_Mean`, `L2_Std`, `Shield_Days`, `Age_Cap`, `CBM_20GP`, `CBM_40HC`, `DOS_Cap`, `Kappa_Cred`, `Gamma_Cannib`, `Fee_Threshold`, `Removal_Fee`, `AIS_Payback`, `Aggregate_MOQ`, `TopUp_Reserve`, and `Snapshot_Date`.
+
+The workbook is saved with `fullCalcOnLoad = True` and `forceFullCalc = True`. Formula cells have no cached values, so **Excel recalculates them on open**; a non-calculating viewer may show blanks until that happens. Future Excel functions are stored with the required `_xlfn.` prefix, and `LET` parameters additionally carry Excel's `_xlpm.` marker.
+
+Native recalculation is not part of CI because it requires a desktop Excel installation. It was nevertheless verified manually on **Excel 16.0 (build 20527)** via COM: the workbook opens without repair, all 8,048 formulas survive an open/save cycle, the KPI cockpit resolves to the same 53 / 8 / \$3,442 / 147 / 11,450 figures as the engine, and `LET` / `XLOOKUP` / `CEILING.MATH` return values. In CI, all 8,048 formulas are parsed with the `formulas` library after normalizing structured table references; the suite also verifies required functions, table/column integrity, SKU alignment, conditional formatting and approval controls.
+
+## 7. Assumptions and limits
+
+- **Synthetic telemetry, real arithmetic.** The feeds are generated, not an audited company ledger. The value is in the decision logic, constraints and reproducibility, not in claiming a real P&L.
+- **One 3PL, one factory lane, USD, weekly ocean cadence.** Multi-warehouse, multi-currency and air-freight optimization are out of scope.
+- **Fee schedules are policy inputs.** The 2026 Amazon fee table is centralized in `src/config.py`; verify current published tariffs before production use.
+- **Unit economics are a benchmark, not an audited P&L.** The healthy/penalized/DTC comparison in section 5 combines config policy constants with 2026 US fulfillment, returns and acquisition-cost benchmarks; it excludes fixed overhead, depreciation and FX.
+- **The workbook is an Excel 365 artifact.** `LET`, `XLOOKUP` and `CEILING.MATH` require a modern Excel build. Static viewers will not calculate it.
+- **No live ERP/Amazon/Shopify connectors.** The CSV contract is intentionally production-shaped so exports can be dropped into `data/raw/`; authentication and API pagination are deliberately excluded.
+- **Native Excel recalculation is not executed in CI.** It was validated manually on Excel 16.0 via COM; formula grammar and structure are tested, and the deterministic Python engine is the numerical source of truth.
+- **Scenario counts versus operational counts.** Exactly 3/4/2 stress cases are injected and tagged in truth data; the KPI “HDoS < 14d” is a fleet-wide operational count and can be larger.
+
+## 8. Quick start
 
 ### Requirements
 
@@ -215,109 +328,7 @@ outputs/
   Weekly_Executive_Briefing.md                 one-page Monday briefing
 ```
 
-## 4. Synthetic data contract
-
-The generator produces a coherent relational star schema. Every feed is deterministic for a given seed and every foreign key resolves to `catalog_master.sku_id`.
-
-| Feed | Grain | Key fields |
-| :--- | :--- | :--- |
-| `catalog_master.csv` | 1 row per child FNSKU | `sku_id`, `parent_sku_id`, dimensions, `abc_xyz_tier`, carton/MOQ spec, costs, `parent_stationary_share` |
-| `amazon_fba_inventory.csv` | 1 row per FNSKU at snapshot | available, FC transfer, inbound, 30/90-day HDoS, five age buckets, 7-day sales |
-| `shopify_sales_report.csv` | 1 row per DTC order line | timestamp, SKU, quantity, gross price, discount, fulfillment status |
-| `warehouse_3pl_stock.csv` | 1 row per FNSKU at snapshot | on-hand, sealed cartons, loose picks, DTC allocation |
-| `daily_sales_history.csv` | 1 row per SKU × channel × day | opening/closing inventory, observed sales, stockout flag, exposure weight τ |
-| `open_purchase_orders.csv` | 1 row per open PO line | ordered/open units, status, freight mode, 3PL ETA |
-| `generation_truth.csv` | validation-only | true daily mean, latent demand, scenario flags and target days |
-| `demand_unconstrained.csv` | 1 row per child SKU | `naive_30d`, `mu_active`, `mu_cs`, `baseline_90d`, `baseline_365d`, shipped `mu_unconstrained`, `sigma_unconstrained`, DTC and global velocities |
-| `estimator_backtest.csv` | 1 row per cutoff × estimator | bias, WAPE, median APE and the censored-subset metrics; produced by the diagnostics backtest, never read by the pipeline |
-
-### Design parameters
-
-- **History:** 365 days; snapshot **2026-10-25**.
-- **Catalog:** 160 child SKUs across 6 parent families: P01 Aero Packing Cubes (36), P02 Vault Compression Bags (36), P03 Transit Toiletry Kits (36), P04 Grid Tech Organizers (24), P05 Cabin Shoe Bags (16), P06 Mesh Laundry Bags (12).
-- **4-D variant matrix:** P01-P03 sizes S/M/L at **12% / 52% / 36%**; P04 Compact/Large at 60/40; P05 Standard/Large at 65/35; P06 S/M/L at 25/45/30. Six colorways at **38% / 24% / 14% / 11% / 8% / 5%** for P01-P04 and four for P05-P06. Hardware: standard zip 68% / water-resistant zip 32% (P01-P04), drawstring 68% / zip 32% (P05), drawstring 100% (P06).
-- **Realized-mix note:** ABC-XYZ tiers are assigned by family-weighted stationary share rank, not by re-normalizing the design weights. The realized mix therefore deviates from the design matrix: in the three hero packing families, size S is **6.3%** of volume versus 12% designed, Black is **46.5%** versus 38%, and Terracotta is **1.4%** versus 5%, while the Pareto invariant (top 30 SKUs = **73.5%**) holds exactly. This is a deliberate modeling trade-off. Tier-first allocation is what creates the Pareto skew the engine is meant to manage, so the catalog is not re-stratified and no KPI is regenerated for cosmetic mix alignment.
-- **Pareto:** the top 18.8% of SKUs (30) generate **73.5%** of unit volume; AX/AY CV is held in the 0.22-0.45 envelope with 14-48 units/day.
-- **Tiers:** AX 18 · AY 12 · BX 30 · BY 20 · CZ 80.
-- **Master cartons:** P01/P02/P04 = 100 u; P03/P05/P06 = 50 u.
-- **MOQs:** P01/P02/P03/P05 = 300 u; P04/P06 = 500 u. The aggregate PO floor is 5,000 u.
-- **Scenario injection:** 3 critical, 4 penalty-band, 2 aged-cliff SKUs, tagged only in `generation_truth.csv`; flags never leak into production-shaped feeds.
-
-The ingestion layer rejects duplicate catalog keys, orphan SKUs, negative inventory, invalid stockout flags, τ outside `[0,1]`, non-carton PO quantities, and missing files. See `src/data/ingestion.py`.
-
-## 5. Decision engine overview
-
-The engine runs four stages in `src/engine/`, with full equations and derivations documented in [`METHOD.md`](METHOD.md):
-
-1. **Demand unconstraining (`unconstraining.py`):** treats observed sales as a thinned Poisson count process weighted by daily in-stock exposure $\tau_{it} \in [0,1]$. When a SKU has zero active days in the trailing 30-day window, the engine widens the window (30d → 90d → 365d) before falling back to cross-sectional sister-SKU imputation.
-2. **Two-echelon safety stock and fee shield (`multiechelon.py`):** combines demand and lead-time variance across both lanes (3PL → FBA at 14 ± 3 days; factory → 3PL at 75 ± 10 days). Non-exempt hero SKUs get a 32-day FBA buffer (28-day Amazon fee threshold + 4-day cushion), and transfers round to master cartons without breaching the 120-day post-transfer age cap.
-3. **Factory MOQ and 20' GP container knapsack (`container_knapsack.py`):** reconciles per-SKU MOQs (300-500 u), the 5,000-unit aggregate PO floor, and the 135-day DOS cap, then packs remaining container capacity via a greedy integer knapsack over Tier-A profit velocity per CBM (filling the baseline 20' GP to **28.770 / 28.8 CBM, 99.9%**).
-4. **Fee-risk and removal payback audit (`fee_audit.py`):** prices 2026 Amazon Low-Inventory-Level Fees ($3,442.00 worst-case 30-day exposure) and Aged Inventory Surcharges ($38.63/month), recommending `EXECUTE REMOVAL` only when removal payback is ≤ 12 months and `DISCOUNT 25% NOW` otherwise.
-
-### Estimator backtest (nine walk-forward cutoffs)
-
-Scored against latent pre-truncation FBA demand (`python -m src.diagnostics.estimator_backtest`):
-
-| Estimator | Mean bias | Mean WAPE | Worst WAPE | Censored-subset WAPE |
-| :--- | ---: | ---: | ---: | ---: |
-| **Shipped ladder (30d → 90d → 365d → sister)** | **+0.5%** | **1.1%** | **2.4%** | **39.5%** |
-| Naive run-rate (sales / 30) | −4.5% | 4.5% | 15.3% | 100.0% |
-| κ=7 credibility blend | +5.8% | 7.0% | 13.3% | 318.5% |
-| Sister prior only | +6.3% | 10.3% | 25.3% | 318.5% |
-
-The naive rule treats stockout days as zero demand, and the κ=7 blend explodes on fully depleted SKUs when their whole family is dark. Widening the exposure window before extrapolating cuts censored-subset WAPE from 318.5% to 39.5%. Full derivations are in [`METHOD.md`](METHOD.md).
-
-## 6. Unit economics: healthy FBA vs penalized FBA vs Shopify DTC
-
-Inventory policy is only defensible if it is connected to contribution margin. The table below prices one unit of the flagship **P01 Aero Packing Cube** (MSRP \$40.00, FOB \$4.20, landed \$5.15) in three operating states: FBA with healthy days of supply, FBA inside the <14-day penalty band, and Shopify DTC fulfilled from the 3PL.
-
-| Unit P&L line | Healthy FBA | Penalized FBA (<14d) | Shopify DTC |
-| :--- | ---: | ---: | ---: |
-| Gross retail price (MSRP) | \$40.00 | \$40.00 | \$40.00 |
-| Promotional / welcome discount | \$0.00 | \$0.00 | −\$2.00 (5.0%) |
-| **Net realized revenue** | **\$40.00** | **\$40.00** | **\$38.00** |
-| FOB factory cost | −\$4.20 | −\$4.20 | −\$4.20 |
-| Ocean freight, duty, 3PL putaway | −\$0.95 | −\$0.95 | −\$0.95 |
-| FBA inbound LTL transfer | -\$0.45 | -\$0.45 | - |
-| **Gross margin after landed COGS and FBA inbound** | **\$34.40** | **\$34.40** | **\$32.85** |
-| Marketplace referral / payment fee | −\$6.00 (15%) | −\$6.00 (15%) | −\$1.40 (2.9% + \$0.30) |
-| Pick, pack and outbound fulfillment | −\$3.15 (FBA small standard) | −\$3.15 (FBA small standard) | −\$6.20 (3PL pick \$1.65 + postage \$4.55) |
-| **Low-Inventory-Level fee** | \$0.00 | **−\$0.89** | N/A |
-| Monthly storage and aged surcharge | −\$0.02 | −\$0.01 | −\$0.01 |
-| Returns processing and shrinkage | −\$1.35 (8.8%) | −\$1.35 (8.8%) | −\$0.95 (6.2%) |
-| Paid media / customer acquisition | −\$4.80 (12% TACoS) | −\$4.80 (12% TACoS) | −\$11.50 (paid-social CPA) |
-| **Net contribution profit per unit** | **\$19.08** | **\$18.20** | **\$12.79** |
-| **Contribution margin** | **47.7%** | **45.5%** | **33.7%** |
-
-**Assumption ledger: what is a policy constant and what is a benchmark.**
-
-- **From `src/config.py`:** Amazon referral **15%** (`AMAZON_REFERRAL_RATE`), low-inventory surcharge **\$0.89** at <14 days (`LOW_INVENTORY_FEE_US`), DTC welcome discount **5%** (`DTC_WELCOME_DISCOUNT`), DTC payment fee **2.9% + \$0.30** (`DTC_PAYMENT_FEE_RATE`, `DTC_PAYMENT_FIXED_FEE`). The fee is zero in the healthy state because effective HDoS is at or above 28 days.
-- **From the research dossier, not a config constant:** FBA fulfillment **\$3.15/unit** (small standard, ≤4 oz) and 3PL pick-and-post **\$6.20/unit** (\$1.65 pick + \$4.55 postage). These are the only two fulfillment lines not stored in `src/config.py`; they are held constant across the FBA states so the comparison isolates **platform policy**, not vendor negotiation. The underlying research dossier is kept private and is not part of this repository.
-- **Other dossier benchmarks:** storage/aged \$0.02, \$0.01 and \$0.01; returns 8.8%, 8.8% and 6.2%; acquisition 12% TACoS, 12% TACoS and an \$11.50 CPA. They are explicit assumptions, not audited actuals.
-- **Scope:** per-unit contribution before fixed overhead, depreciation, FX and corporate payroll. P01 is used because it is the highest-volume family; other families have different retail and landed costs and would move the levels, not the ranking. All percentages are of gross MSRP except the DTC margin, which is stated on net realized revenue of \$38.00.
-
-**Reading the result.** One week inside the <14-day band costs **\$0.88 per unit**, or **4.6% of healthy contribution**, which is exactly why this week's transfer exposure is **\$3,442.00**. That is the economic value of the 32-day policy shield. Shopify DTC earns **\$6.29 less per unit** than healthy FBA, but the gap is not caused by fulfillment alone: paid media is **\$6.70 higher** and 3PL postage is **\$3.05 higher**, partly offset by the absence of the 15% referral fee. DTC is therefore a **margin-mix and customer-ownership decision**, while the FBA shield is **cheap insurance against a known, dated penalty**. The engine optimizes the second; the first belongs to the commercial strategy.
-
-## 7. The Excel sign-off workbook
-
-`outputs/Weekly_Operations_Replenishment_Model.xlsx` contains six tabs, five Excel tables, 21 named policy controls and **8,048 live formulas** (Excel reports 8,070 because four merged ranges inherit their anchor's formula). The Python engine is the single source of truth for policy decisions: unconstrained demand, safety stock, fee shields, ROP/S_max, age-safe carton targets and the container allocation are written as engine outputs. The workbook keeps the arithmetic auditable: units, CBM, fee exposure, alerts, MOQ/DOS checks and every KPI aggregate are live formulas over those decisions.
-
-| Tab | Purpose | Representative live formulas |
-| :--- | :--- | :--- |
-| `00_Exec_Control_Tower` | KPI cockpit, integrity checks, risk register, approval control | `COUNTA(tbl_Catalog[sku_id])`, `SUM`, `COUNTIF`, `CBM_20GP` |
-| `01_Catalog_&_Parameters` | 160-SKU catalog plus policy controls (`B3:B12`, `F3:F12`) | Named ranges drive every other tab |
-| `02_Demand_Unconstraining` | Naive vs active-day vs sister vs fallback pool, σ, uplift | Naive and DTC rates in `G5`/`O5`, uplift and exposure checks `T5:X5`; `K5` is the engine's shipped velocity (ladder `H5` → `Y5` → `J5`) |
-| `03_FBA_Nivel1_Transfer` | SS₁, shield, ROP/Smax, age-safe carton transfer, fee exposure | Transfer `MIN(R5,Q5) × carton_qty` in `S5`; exposure `Z5`; carton check `AB5` |
-| `04_Factory_Nivel2_PO_&_CBM` | SS₂, ROP₂/Smax₂, MOQ reconciliation, top-up, CBM and status | `LET` + `CEILING.MATH` in `P5`; `DOS_Cap` status in `Z5` |
-| `05_Fee_Risk_Audit` | Low-inventory and aged fee exposure, removal payback, recommendation | `AIS_Payback` in `S5`; `EXECUTE REMOVAL` / `DISCOUNT 25% NOW` |
-
-Key controls include `L1_Mean`, `L1_Std`, `L2_Mean`, `L2_Std`, `Shield_Days`, `Age_Cap`, `CBM_20GP`, `CBM_40HC`, `DOS_Cap`, `Kappa_Cred`, `Gamma_Cannib`, `Fee_Threshold`, `Removal_Fee`, `AIS_Payback`, `Aggregate_MOQ`, `TopUp_Reserve`, and `Snapshot_Date`.
-
-The workbook is saved with `fullCalcOnLoad = True` and `forceFullCalc = True`. Formula cells have no cached values, so **Excel recalculates them on open**; a non-calculating viewer may show blanks until that happens. Future Excel functions are stored with the required `_xlfn.` prefix, and `LET` parameters additionally carry Excel's `_xlpm.` marker.
-
-Native recalculation is not part of CI because it requires a desktop Excel installation. It was nevertheless verified manually on **Excel 16.0 (build 20527)** via COM: the workbook opens without repair, all 8,048 formulas survive an open/save cycle, the KPI cockpit resolves to the same 53 / 8 / \$3,442 / 147 / 11,450 figures as the engine, and `LET` / `XLOOKUP` / `CEILING.MATH` return values. In CI, all 8,048 formulas are parsed with the `formulas` library after normalizing structured table references; the suite also verifies required functions, table/column integrity, SKU alignment, conditional formatting and approval controls.
-
-## 8. Repository layout
+## 9. Repository layout
 
 ```text
 omnichannel-inventory-control-tower/
@@ -370,7 +381,7 @@ from src.data.database import build_database
 build_database()   # -> data/processed/control_tower.duckdb
 ```
 
-## 9. Reproducibility and testing
+## 10. Reproducibility and testing
 
 > **Before opening the workbook outside Excel.** The `.xlsx` is saved with `fullCalcOnLoad`, so Excel 365 (desktop) recalculates its 8,048 live formulas on open. Formula cells carry no cached values: Google Sheets, GitHub's file preview, macOS QuickLook or any non-calculating viewer may show blank cells or unresolved `_xlfn.` functions. For a viewer-agnostic read, use `outputs/Weekly_Executive_Briefing.md` and the CSVs/JSON in `data/processed/`; they carry the same KPIs.
 
@@ -396,17 +407,6 @@ Run a focused slice with, for example:
 python -m pytest tests/test_engine.py -q
 python -m pytest tests/test_excel_workbook.py -q
 ```
-
-## 10. Assumptions and limits
-
-- **Synthetic telemetry, real arithmetic.** The feeds are generated, not an audited company ledger. The value is in the decision logic, constraints and reproducibility, not in claiming a real P&L.
-- **One 3PL, one factory lane, USD, weekly ocean cadence.** Multi-warehouse, multi-currency and air-freight optimization are out of scope.
-- **Fee schedules are policy inputs.** The 2026 Amazon fee table is centralized in `src/config.py`; verify current published tariffs before production use.
-- **Unit economics are a benchmark, not an audited P&L.** The healthy/penalized/DTC comparison in section 6 combines config policy constants with the research dossier's fulfillment, returns and acquisition-cost assumptions; it excludes fixed overhead, depreciation and FX.
-- **The workbook is an Excel 365 artifact.** `LET`, `XLOOKUP` and `CEILING.MATH` require a modern Excel build. Static viewers will not calculate it.
-- **No live ERP/Amazon/Shopify connectors.** The CSV contract is intentionally production-shaped so exports can be dropped into `data/raw/`; authentication and API pagination are deliberately excluded.
-- **Native Excel recalculation is not executed in CI.** It was validated manually on Excel 16.0 via COM; formula grammar and structure are tested, and the deterministic Python engine is the numerical source of truth.
-- **Scenario counts versus operational counts.** Exactly 3/4/2 stress cases are injected and tagged in truth data; the KPI “HDoS < 14d” is a fleet-wide operational count and can be larger.
 
 ## 11. Documentation
 
